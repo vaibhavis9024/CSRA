@@ -7,7 +7,7 @@ import logging
 import os
 from typing import Any
 
-from csra.schemas.support import IssueAnalysis, SupportRequest, ToolResult
+from csra.schemas.support import IssueAnalysis, PolicyChunk, SupportRequest, ToolResult
 from csra.utils.config import Settings, get_settings
 from evals.models.base import BaseModelAdapter
 from evals.models.cloudflare import CloudflareAdapter, build_cloudflare_base_url
@@ -71,20 +71,24 @@ Strict rules:
   }
 """
 
-INVESTIGATION_SUMMARY_PROMPT = """You are the investigation summarizer for CSRA (Customer Support Resolution Agent).
-Summarize ONLY factual findings directly supported by the tool results gathered so far.
+INVESTIGATION_SUMMARY_PROMPT = """You are the evidence-grounded summarizer for CSRA (Customer Support Resolution Agent).
+Summarize ONLY factual findings directly supported by tool results and retrieved policy chunks.
 
 Strict rules:
-- State factual findings supported by tool outputs.
-- Explicitly note unavailable, failed, or missing information.
-- NEVER invent facts, policies, or eligibility.
-- NEVER propose a resolution or claim an action (refund, cancellation, replacement) was performed.
+- Clearly distinguish in evidence_summary:
+  1) Verified customer facts (from tool outputs)
+  2) Applicable policy information (citing retrieved chunks as [policy_id, section], e.g. [POL-PAY-001, Section 1: Payment Deducted but Order Unpaid])
+  3) Unresolved information (missing or unverified facts)
+- Cite ONLY policies actually present in retrieved_policies.
+- If policy_retrieval_status is "no_results", "failed", or retrieved_policies is empty, explicitly state that policy evidence was unavailable and NEVER invent policy rules.
+- Do NOT treat similarity scores as proof that a policy applies.
+- NEVER invent facts, make unsupported eligibility claims, or claim an action (refund, cancellation, replacement) was performed.
 - Use investigation_status from: "completed", "incomplete", "needs_clarification", "failed".
 - Respond ONLY with valid JSON matching:
   {
     "investigation_status": "<completed|incomplete|needs_clarification|failed>",
     "findings": ["<factual finding>"],
-    "evidence_summary": "<concise grounded summary>",
+    "evidence_summary": "<concise grounded summary with policy citations when available>",
     "unresolved_questions": ["<string>"],
     "customer_information_required": ["<string>"],
     "investigation_complete": <true|false>
@@ -240,14 +244,28 @@ async def summarize_investigation(
     analysis: IssueAnalysis,
     tool_results: list[ToolResult],
     incomplete_reason: str | None = None,
+    retrieved_policies: list[PolicyChunk] | None = None,
+    policy_retrieval_status: str = "not_run",
 ) -> dict[str, Any]:
-    """Call the LLM to produce an evidence-grounded investigation summary."""
+    """Call the LLM to produce an evidence- and policy-grounded summary."""
+    policies_payload = [
+        {
+            "policy_id": p.policy_id,
+            "policy_title": p.policy_title,
+            "section": p.section,
+            "version": p.version,
+            "content": p.content,
+        }
+        for p in (retrieved_policies or [])
+    ]
     user_content = json.dumps(
         {
             "customer_message": message,
             "issue_analysis": analysis.model_dump(),
             "tool_results": [r.model_dump() for r in tool_results],
             "incomplete_reason": incomplete_reason,
+            "policy_retrieval_status": policy_retrieval_status,
+            "retrieved_policies": policies_payload,
         }
     )
     return await _call_json_llm(

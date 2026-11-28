@@ -1,4 +1,4 @@
-"""LangGraph state schema for Stage 0 and Stage 1."""
+"""LangGraph state schema for Stage 0, Stage 1, and Stage 2."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from csra.schemas.support import (
     InvestigationPlan,
     InvestigationSummary,
     IssueAnalysis,
+    PolicyChunk,
     ToolResult,
 )
 
@@ -33,6 +34,13 @@ class SupportAgentState(TypedDict, total=False):
     investigation_summary: InvestigationSummary | None
     limit_reached: bool
     incomplete_reason: str | None
+
+    # Stage 2 policy retrieval state
+    policy_query: str | None
+    retrieved_policy_chunks: list[PolicyChunk]
+    policy_retrieval_status: str
+    policy_retrieval_error: str | None
+    grounded_summary: str
 
     processing_status: str
     error: str | None
