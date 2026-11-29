@@ -7,7 +7,13 @@ import logging
 import os
 from typing import Any
 
-from csra.schemas.support import IssueAnalysis, PolicyChunk, SupportRequest, ToolResult
+from csra.schemas.support import (
+    IssueAnalysis,
+    PolicyChunk,
+    ResolutionType,
+    SupportRequest,
+    ToolResult,
+)
 from csra.utils.config import Settings, get_settings
 from evals.models.base import BaseModelAdapter
 from evals.models.cloudflare import CloudflareAdapter, build_cloudflare_base_url
@@ -273,5 +279,74 @@ async def summarize_investigation(
         session_id=session_id,
         step_name="summarize_investigation",
         system_prompt=INVESTIGATION_SUMMARY_PROMPT,
+        user_content=user_content,
+    )
+
+
+RESOLUTION_PROPOSAL_PROMPT = f"""You are the resolution proposal module for CSRA (Customer Support Resolution Agent).
+Based ONLY on verified investigation tool results and retrieved policy chunks, propose the safest next step.
+You are ONLY proposing a recommendation—NEVER claim an action was executed or guaranteed.
+
+Allowed resolution_type values:
+{", ".join(t.value for t in ResolutionType)}
+
+Strict rules:
+- Cite ONLY tool names from tool_results where success=true in evidence_references.
+- Cite ONLY policies actually present in retrieved_policies in policy_references.
+- If policy_retrieval_status is not "retrieved", policy_references MUST be [].
+- NEVER say "Your refund has been processed", "I cancelled your order", or "You are guaranteed a refund".
+- For high-risk, account security, conflicting evidence, or incomplete investigations, set requires_human_review=true.
+- Respond ONLY with valid JSON matching:
+  {{
+    "resolution_type": "<allowed_value>",
+    "recommended_action": "<concise recommended next step>",
+    "reason": "<grounded explanation>",
+    "customer_message": "<polite, accurate customer-facing message>",
+    "required_information": ["<string>"],
+    "evidence_references": [{{"tool_name": "<name>", "finding": "<fact>"}}],
+    "policy_references": [
+      {{
+        "policy_id": "<POL-...>",
+        "policy_title": "<title>",
+        "section": "<section>",
+        "version": "<version>",
+        "score": <float>,
+        "source_file": "<file>"
+      }}
+    ],
+    "requires_human_review": <true|false>,
+    "risk_level": "<low|medium|high>"
+  }}
+"""
+
+
+async def propose_resolution(
+    client: BaseModelAdapter,
+    session_id: str,
+    message: str,
+    analysis: IssueAnalysis,
+    tool_results: list[ToolResult],
+    retrieved_policies: list[PolicyChunk],
+    investigation_status: str,
+    policy_retrieval_status: str,
+    unresolved_questions: list[str],
+) -> dict[str, Any]:
+    """Call the LLM to generate a structured Stage 3 resolution proposal."""
+    user_content = json.dumps(
+        {
+            "customer_message": message,
+            "issue_analysis": analysis.model_dump(),
+            "investigation_status": investigation_status,
+            "tool_results": [r.model_dump() for r in tool_results],
+            "policy_retrieval_status": policy_retrieval_status,
+            "retrieved_policies": [p.model_dump() for p in retrieved_policies],
+            "unresolved_questions": unresolved_questions,
+        }
+    )
+    return await _call_json_llm(
+        client=client,
+        session_id=session_id,
+        step_name="propose_resolution",
+        system_prompt=RESOLUTION_PROPOSAL_PROMPT,
         user_content=user_content,
     )

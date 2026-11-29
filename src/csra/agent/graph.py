@@ -10,10 +10,12 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from csra.agent.state import SupportAgentState
+from csra.agent.validator import validate_resolution_proposal
 from csra.llm.client import (
     LLMServiceError,
     analyze_support_request,
     plan_investigation,
+    propose_resolution,
     summarize_investigation,
 )
 from csra.rag.retriever import PolicyRetriever, build_policy_query
@@ -21,6 +23,8 @@ from csra.schemas.support import (
     InvestigationPlan,
     InvestigationSummary,
     IssueAnalysis,
+    ResolutionType,
+    RiskLevel,
     SupportRequest,
     ToolResult,
 )
@@ -124,8 +128,9 @@ def build_stage1_graph(
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
     policy_retriever: PolicyRetriever | None = None,
+    include_proposal: bool = False,
 ) -> Any:
-    """Compile the Stage 1/2 bounded investigation + policy retrieval LangGraph workflow."""
+    """Compile the Stage 1/2/3 bounded investigation + policy retrieval + proposal workflow."""
     understand_request, validate_output = _build_understanding_nodes(llm_client)
 
     def route_after_understanding(state: SupportAgentState) -> str:
@@ -326,6 +331,89 @@ def build_stage1_graph(
                 "processing_status": "investigated",
             }
 
+    async def propose_step(state: SupportAgentState) -> dict[str, Any]:
+        session_id = state["session_id"]
+        analysis: IssueAnalysis = state["issue_analysis"]  # type: ignore[assignment]
+        logger.info("Node 'propose_resolution' started for session=%s", session_id)
+
+        if analysis.needs_clarification:
+            missing = analysis.missing_information or ["additional order or issue details"]
+            return {
+                "raw_proposal": {
+                    "proposal_id": f"prop_{session_id}",
+                    "resolution_type": ResolutionType.CUSTOMER_INFORMATION_REQUIRED.value,
+                    "recommended_action": "Request missing details from the customer.",
+                    "reason": "Insufficient information provided to investigate the issue.",
+                    "customer_message": (
+                        "I need a bit more information to help investigate your request: "
+                        + ", ".join(missing)
+                        + "."
+                    ),
+                    "required_information": missing,
+                    "evidence_references": [],
+                    "policy_references": [],
+                    "requires_human_review": False,
+                    "risk_level": RiskLevel.LOW.value,
+                }
+            }
+
+        summary: InvestigationSummary | None = state.get("investigation_summary")
+        try:
+            raw_prop = await propose_resolution(
+                client=llm_client,
+                session_id=session_id,
+                message=state["message"],
+                analysis=analysis,
+                tool_results=state.get("tool_results", []),
+                retrieved_policies=state.get("retrieved_policy_chunks", []),
+                investigation_status=state.get("investigation_status", "incomplete"),
+                policy_retrieval_status=state.get("policy_retrieval_status", "not_run"),
+                unresolved_questions=summary.unresolved_questions if summary else [],
+            )
+            logger.info(
+                "Node 'propose_resolution' completed for session=%s type=%s",
+                session_id,
+                raw_prop.get("resolution_type"),
+            )
+            return {"raw_proposal": raw_prop}
+        except LLMServiceError as exc:
+            logger.warning("Proposal generation failed for session=%s: %s", session_id, exc)
+            return {"raw_proposal": None}
+
+    async def validate_proposal_step(state: SupportAgentState) -> dict[str, Any]:
+        session_id = state["session_id"]
+        validation = validate_resolution_proposal(
+            raw_proposal=state.get("raw_proposal"),
+            tool_results=state.get("tool_results", []),
+            retrieved_chunks=state.get("retrieved_policy_chunks", []),
+            investigation_status=state.get("investigation_status", "incomplete"),
+            policy_retrieval_status=state.get("policy_retrieval_status", "not_run"),
+            issue_analysis=state.get("issue_analysis"),
+            session_id=session_id,
+        )
+        logger.info(
+            "Node 'validate_proposal' completed for session=%s status=%s human_review=%s",
+            session_id,
+            validation.validation_status.value,
+            validation.requires_human_review,
+        )
+        if validation.is_valid and validation.validated_proposal is not None:
+            customer_msg = validation.validated_proposal.customer_message
+        else:
+            customer_msg = (
+                "I was unable to produce a validated recommendation automatically. "
+                "This issue should be reviewed by a support specialist."
+            )
+
+        return {
+            "proposal_validation": validation,
+            "resolution_proposal": validation.validated_proposal,
+            "proposal_status": validation.validation_status.value,
+            "requires_human_review": validation.requires_human_review,
+            "review_reasons": validation.review_reasons,
+            "customer_message": customer_msg,
+        }
+
     graph = StateGraph(SupportAgentState)
     graph.add_node("understand_request", understand_request)
     graph.add_node("validate_output", validate_output)
@@ -355,6 +443,34 @@ def build_stage1_graph(
         },
     )
     graph.add_edge("retrieve_policies", "generate_summary")
-    graph.add_edge("generate_summary", END)
+
+    if include_proposal:
+        graph.add_node("propose_resolution", propose_step)
+        graph.add_node("validate_proposal", validate_proposal_step)
+        graph.add_edge("generate_summary", "propose_resolution")
+        graph.add_edge("propose_resolution", "validate_proposal")
+        graph.add_edge("validate_proposal", END)
+    else:
+        graph.add_edge("generate_summary", END)
 
     return graph.compile()
+
+
+def build_stage3_graph(
+    llm_client: BaseModelAdapter,
+    tool_registry: ToolRegistry,
+    policy_retriever: PolicyRetriever | None = None,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+    max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
+) -> Any:
+    """Compile the full Stage 3 workflow including proposal generation and validation."""
+    return build_stage1_graph(
+        llm_client=llm_client,
+        tool_registry=tool_registry,
+        max_iterations=max_iterations,
+        max_tool_calls=max_tool_calls,
+        max_tools_per_plan=max_tools_per_plan,
+        policy_retriever=policy_retriever,
+        include_proposal=True,
+    )
