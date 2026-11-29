@@ -103,6 +103,26 @@ def test_support_endpoint_investigates_and_returns_findings() -> None:
             "customer_information_required": [],
             "investigation_complete": True,
         },
+        {
+            "resolution_type": "payment_reconciliation",
+            "recommended_action": "Submit ORD-1001 for payment reconciliation.",
+            "reason": "Payment PAY-5001 is deducted while ORD-1001 is unpaid.",
+            "customer_message": "Your payment shows as deducted while the order is unpaid; I recommend payment reconciliation.",
+            "required_information": [],
+            "evidence_references": [{"tool_name": "get_payment_status", "finding": "Payment deducted"}],
+            "policy_references": [
+                {
+                    "policy_id": "POL-PAY-001",
+                    "policy_title": "Payment Reconciliation Policy",
+                    "section": "Section 1: Payment Deducted but Order Unpaid",
+                    "version": "1.0",
+                    "score": 0.92,
+                    "source_file": "POL-PAY-001_payment_reconciliation.md",
+                }
+            ],
+            "requires_human_review": False,
+            "risk_level": "low",
+        },
     ])
     app.dependency_overrides[get_llm_client] = lambda: mock_adapter
     hit = SimpleNamespace(
@@ -141,6 +161,10 @@ def test_support_endpoint_investigates_and_returns_findings() -> None:
     assert validated.tools_executed == ["get_order_details", "get_payment_status"]
     assert validated.policy_retrieval_status == "retrieved"
     assert validated.retrieved_policies[0].policy_id == "POL-PAY-001"
+    assert validated.proposal_validation_status == "validated"
+    assert validated.resolution_proposal is not None
+    assert validated.resolution_proposal.resolution_type.value == "payment_reconciliation"
+    assert validated.requires_human_review is False
     assert len(validated.findings) == 2
 
 
@@ -169,6 +193,17 @@ def test_support_endpoint_unauthorized_order_handled_safely() -> None:
             "customer_information_required": ["order_id"],
             "investigation_complete": False,
         },
+        {
+            "resolution_type": "customer_information_required",
+            "recommended_action": "Ask customer to verify their order ID.",
+            "reason": "Order ORD-9999 could not be accessed.",
+            "customer_message": "Please verify your order ID so we can investigate further.",
+            "required_information": ["order_id"],
+            "evidence_references": [],
+            "policy_references": [],
+            "requires_human_review": True,
+            "risk_level": "medium",
+        },
     ])
     app.dependency_overrides[get_llm_client] = lambda: mock_adapter
     app.dependency_overrides[get_policy_retriever] = lambda: PolicyRetriever(
@@ -190,6 +225,7 @@ def test_support_endpoint_unauthorized_order_handled_safely() -> None:
     data = resp.json()
     assert data["investigation_status"] == "incomplete"
     assert data["policy_retrieval_status"] == "failed"
+    assert data["proposal_validation_status"] == "needs_information"
     assert "customer_999" not in json.dumps(data)
 
 

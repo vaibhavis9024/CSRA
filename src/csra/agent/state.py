@@ -9,6 +9,8 @@ from csra.schemas.support import (
     InvestigationSummary,
     IssueAnalysis,
     PolicyChunk,
+    ProposalValidationResult,
+    ResolutionProposal,
     ToolResult,
 )
 
@@ -41,6 +43,15 @@ class SupportAgentState(TypedDict, total=False):
     policy_retrieval_status: str
     policy_retrieval_error: str | None
     grounded_summary: str
+
+    # Stage 3 resolution proposal & validation state
+    raw_proposal: dict[str, Any] | None
+    resolution_proposal: ResolutionProposal | None
+    proposal_validation: ProposalValidationResult | None
+    proposal_status: str
+    requires_human_review: bool
+    review_reasons: list[str]
+    customer_message: str
 
     processing_status: str
     error: str | None
