@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -109,6 +110,73 @@ class InvestigationSummary(BaseModel):
     investigation_complete: bool = False
 
 
+class ResolutionType(StrEnum):
+    """Finite set of supported CSRA resolution proposal categories."""
+
+    PAYMENT_RECONCILIATION = "payment_reconciliation"
+    REFUND_REVIEW = "refund_review"
+    ORDER_CANCELLATION_REVIEW = "order_cancellation_review"
+    DELIVERY_INVESTIGATION = "delivery_investigation"
+    RETURN_REVIEW = "return_review"
+    REPLACEMENT_REVIEW = "replacement_review"
+    ACCOUNT_SECURITY_REVIEW = "account_security_review"
+    CUSTOMER_INFORMATION_REQUIRED = "customer_information_required"
+    GENERAL_GUIDANCE = "general_guidance"
+    HUMAN_ESCALATION = "human_escalation"
+    NO_ACTION_REQUIRED = "no_action_required"
+
+
+class RiskLevel(StrEnum):
+    """Risk classification for a proposed resolution."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class ValidationStatus(StrEnum):
+    """Deterministic validation outcome for a resolution proposal."""
+
+    VALIDATED = "validated"
+    REJECTED = "rejected"
+    REQUIRES_REVIEW = "requires_review"
+    NEEDS_INFORMATION = "needs_information"
+
+
+class EvidenceReference(BaseModel):
+    """Reference linking a proposal claim to an actual Stage 1 tool result."""
+
+    tool_name: str = Field(..., min_length=1)
+    finding: str = Field(..., min_length=1)
+
+
+class ResolutionProposal(BaseModel):
+    """Structured Stage 3 resolution proposal (recommendation only, never executed)."""
+
+    proposal_id: str = Field(..., min_length=1)
+    resolution_type: ResolutionType
+    recommended_action: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)
+    customer_message: str = Field(..., min_length=1)
+    required_information: list[str] = Field(default_factory=list)
+    evidence_references: list[EvidenceReference] = Field(default_factory=list)
+    policy_references: list[PolicyReference] = Field(default_factory=list)
+    requires_human_review: bool = False
+    risk_level: RiskLevel = RiskLevel.LOW
+
+
+class ProposalValidationResult(BaseModel):
+    """Result of deterministic validation on an LLM-generated ResolutionProposal."""
+
+    is_valid: bool
+    validation_status: ValidationStatus
+    validation_errors: list[str] = Field(default_factory=list)
+    validation_warnings: list[str] = Field(default_factory=list)
+    requires_human_review: bool = False
+    review_reasons: list[str] = Field(default_factory=list)
+    validated_proposal: ResolutionProposal | None = None
+
+
 class SupportResponse(BaseModel):
     """API response returned by POST /api/v1/support."""
 
@@ -131,3 +199,7 @@ class SupportResponse(BaseModel):
     policy_retrieval_status: str = "not_run"
     retrieved_policies: list[PolicyReference] = Field(default_factory=list)
     grounded_summary: str = ""
+    resolution_proposal: ResolutionProposal | None = None
+    proposal_validation_status: str = "not_run"
+    requires_human_review: bool = False
+    customer_message: str = ""

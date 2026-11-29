@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from csra.agent.graph import build_stage1_graph
+from csra.agent.graph import build_stage3_graph
 from csra.llm.client import LLMServiceError, create_llm_client
 from csra.rag.retriever import PolicyRetriever, get_policy_retriever
 from csra.schemas.support import (
@@ -64,7 +64,7 @@ async def handle_support_request(
     start = time.perf_counter()
     logger.info("Workflow started for session=%s", payload.session_id)
 
-    graph = build_stage1_graph(llm_client, tool_registry, policy_retriever=policy_retriever)
+    graph = build_stage3_graph(llm_client, tool_registry, policy_retriever=policy_retriever)
     result = await graph.ainvoke(
         {
             "session_id": payload.session_id,
@@ -137,4 +137,8 @@ async def handle_support_request(
         policy_retrieval_status=retrieval_status,
         retrieved_policies=policy_refs,
         grounded_summary=result.get("grounded_summary", ""),
+        resolution_proposal=result.get("resolution_proposal"),
+        proposal_validation_status=result.get("proposal_status", "not_run"),
+        requires_human_review=result.get("requires_human_review", False),
+        customer_message=result.get("customer_message", ""),
     )
