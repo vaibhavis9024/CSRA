@@ -16,6 +16,7 @@ from csra.llm.client import (
     plan_investigation,
     summarize_investigation,
 )
+from csra.rag.retriever import PolicyRetriever, build_policy_query
 from csra.schemas.support import (
     InvestigationPlan,
     InvestigationSummary,
@@ -122,8 +123,9 @@ def build_stage1_graph(
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
+    policy_retriever: PolicyRetriever | None = None,
 ) -> Any:
-    """Compile the Stage 1 bounded investigation LangGraph workflow."""
+    """Compile the Stage 1/2 bounded investigation + policy retrieval LangGraph workflow."""
     understand_request, validate_output = _build_understanding_nodes(llm_client)
 
     def route_after_understanding(state: SupportAgentState) -> str:
@@ -223,20 +225,47 @@ def build_stage1_graph(
     def check_evidence(state: SupportAgentState) -> str:
         plan = state.get("investigation_plan")
         if plan is None or state.get("limit_reached"):
-            return "summarize"
+            return "retrieve_policies"
         if plan.investigation_complete or plan.missing_information or not plan.tool_requests:
-            return "summarize"
+            return "retrieve_policies"
         if state.get("iteration_count", 0) >= max_iterations:
-            return "summarize"
+            return "retrieve_policies"
         if state.get("tool_call_count", 0) >= max_tool_calls:
-            return "summarize"
+            return "retrieve_policies"
         return "continue"
+
+    async def retrieve_policies(state: SupportAgentState) -> dict[str, Any]:
+        session_id = state["session_id"]
+        if policy_retriever is None:
+            return {
+                "policy_query": None,
+                "retrieved_policy_chunks": [],
+                "policy_retrieval_status": "skipped",
+                "policy_retrieval_error": None,
+            }
+
+        analysis: IssueAnalysis = state["issue_analysis"]  # type: ignore[assignment]
+        query = build_policy_query(
+            message=state["message"],
+            analysis=analysis,
+            tool_results=state.get("tool_results", []),
+        )
+        logger.info("Node 'retrieve_policies' started for session=%s", session_id)
+        retrieval = policy_retriever.retrieve(query)
+        return {
+            "policy_query": retrieval.query,
+            "retrieved_policy_chunks": retrieval.chunks,
+            "policy_retrieval_status": retrieval.status,
+            "policy_retrieval_error": retrieval.error,
+        }
 
     async def generate_summary(state: SupportAgentState) -> dict[str, Any]:
         session_id = state["session_id"]
         analysis: IssueAnalysis = state["issue_analysis"]  # type: ignore[assignment]
         tool_results = state.get("tool_results", [])
         incomplete_reason = state.get("incomplete_reason")
+        retrieved_chunks = state.get("retrieved_policy_chunks", [])
+        retrieval_status = state.get("policy_retrieval_status", "not_run")
 
         if analysis.needs_clarification:
             summary = InvestigationSummary(
@@ -250,6 +279,7 @@ def build_stage1_graph(
             return {
                 "investigation_summary": summary,
                 "investigation_status": summary.investigation_status,
+                "grounded_summary": summary.evidence_summary,
                 "processing_status": "investigated",
             }
 
@@ -261,6 +291,8 @@ def build_stage1_graph(
                 analysis=analysis,
                 tool_results=tool_results,
                 incomplete_reason=incomplete_reason,
+                retrieved_policies=retrieved_chunks,
+                policy_retrieval_status=retrieval_status,
             )
             summary = InvestigationSummary.model_validate(raw_sum)
             if incomplete_reason or state.get("limit_reached"):
@@ -270,11 +302,11 @@ def build_stage1_graph(
             return {
                 "investigation_summary": summary,
                 "investigation_status": summary.investigation_status,
+                "grounded_summary": summary.evidence_summary,
                 "processing_status": "investigated",
             }
         except (LLMServiceError, ValidationError) as exc:
             logger.warning("Summarization failed for session=%s: %s", session_id, exc)
-            # Fall back to factual tool findings without inventing anything
             findings = [
                 f"{r.tool_name}: {json.dumps(r.data)}" if r.success else f"{r.tool_name} failed: {r.error}"
                 for r in tool_results
@@ -290,6 +322,7 @@ def build_stage1_graph(
             return {
                 "investigation_summary": summary,
                 "investigation_status": "incomplete",
+                "grounded_summary": summary.evidence_summary,
                 "processing_status": "investigated",
             }
 
@@ -298,6 +331,7 @@ def build_stage1_graph(
     graph.add_node("validate_output", validate_output)
     graph.add_node("plan_investigation", plan_next_step)
     graph.add_node("execute_tools", execute_tools)
+    graph.add_node("retrieve_policies", retrieve_policies)
     graph.add_node("generate_summary", generate_summary)
 
     graph.add_edge(START, "understand_request")
@@ -317,9 +351,10 @@ def build_stage1_graph(
         check_evidence,
         {
             "continue": "plan_investigation",
-            "summarize": "generate_summary",
+            "retrieve_policies": "retrieve_policies",
         },
     )
+    graph.add_edge("retrieve_policies", "generate_summary")
     graph.add_edge("generate_summary", END)
 
     return graph.compile()

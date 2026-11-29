@@ -3,16 +3,39 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from csra.api.routes import get_llm_client
+from csra.api.routes import get_llm_client, get_policy_retriever
 from csra.main import app
+from csra.rag.embeddings import EmbeddingService
+from csra.rag.retriever import PolicyRetriever
+from csra.rag.vector_store import PolicyVectorStore
 from csra.schemas.support import SupportResponse
 from evals.models.cloudflare import CloudflareAdapter, build_cloudflare_base_url
+
+
+class _FakeEmb:
+    def get_sentence_embedding_dimension(self) -> int:
+        return 3
+
+    def encode(self, texts: Any, normalize_embeddings: bool = True) -> Any:  # noqa: ARG002
+        return [0.5, 0.5, 0.5]
+
+
+class _FakeQdrant:
+    def __init__(self, hits: list[Any] | None = None, fail: bool = False) -> None:
+        self.hits = hits or []
+        self.fail = fail
+
+    def query_points(self, **kwargs: Any) -> Any:  # noqa: ARG002
+        if self.fail:
+            raise RuntimeError("Qdrant unavailable")
+        return SimpleNamespace(points=self.hits)
 
 
 def _queued_override_adapter(responses: list[dict[str, Any]]) -> CloudflareAdapter:
@@ -82,6 +105,23 @@ def test_support_endpoint_investigates_and_returns_findings() -> None:
         },
     ])
     app.dependency_overrides[get_llm_client] = lambda: mock_adapter
+    hit = SimpleNamespace(
+        score=0.92,
+        payload={
+            "chunk_id": "POL-PAY-001:0:0",
+            "policy_id": "POL-PAY-001",
+            "policy_title": "Payment Reconciliation Policy",
+            "section": "Section 1: Payment Deducted but Order Unpaid",
+            "version": "1.0",
+            "effective_date": "2026-01-01",
+            "content": "Flag mismatch for reconciliation.",
+            "source_file": "POL-PAY-001_payment_reconciliation.md",
+        },
+    )
+    app.dependency_overrides[get_policy_retriever] = lambda: PolicyRetriever(
+        EmbeddingService(model=_FakeEmb()),
+        PolicyVectorStore(client=_FakeQdrant([hit])),
+    )
 
     with TestClient(app) as client:
         resp = client.post(
@@ -99,6 +139,8 @@ def test_support_endpoint_investigates_and_returns_findings() -> None:
     assert validated.investigation_status == "completed"
     assert validated.investigation_complete is True
     assert validated.tools_executed == ["get_order_details", "get_payment_status"]
+    assert validated.policy_retrieval_status == "retrieved"
+    assert validated.retrieved_policies[0].policy_id == "POL-PAY-001"
     assert len(validated.findings) == 2
 
 
@@ -129,6 +171,10 @@ def test_support_endpoint_unauthorized_order_handled_safely() -> None:
         },
     ])
     app.dependency_overrides[get_llm_client] = lambda: mock_adapter
+    app.dependency_overrides[get_policy_retriever] = lambda: PolicyRetriever(
+        EmbeddingService(model=_FakeEmb()),
+        PolicyVectorStore(client=_FakeQdrant(fail=True)),
+    )
 
     with TestClient(app) as client:
         resp = client.post(
@@ -143,6 +189,7 @@ def test_support_endpoint_unauthorized_order_handled_safely() -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["investigation_status"] == "incomplete"
+    assert data["policy_retrieval_status"] == "failed"
     assert "customer_999" not in json.dumps(data)
 
 

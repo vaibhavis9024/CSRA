@@ -1,4 +1,4 @@
-"""Pydantic schemas for Stage 0 understanding and Stage 1 investigation."""
+"""Pydantic schemas for Stage 0 understanding, Stage 1 investigation, and Stage 2 policy RAG."""
 
 from __future__ import annotations
 
@@ -63,8 +63,43 @@ class ToolResult(BaseModel):
     error: str | None = None
 
 
+class PolicyChunk(BaseModel):
+    """A single policy chunk retrieved from Qdrant with full source metadata."""
+
+    chunk_id: str
+    policy_id: str
+    policy_title: str
+    section: str
+    version: str
+    effective_date: str
+    policy_category: str = ""
+    content: str
+    score: float = 0.0
+    source_file: str
+
+
+class PolicyReference(BaseModel):
+    """Concise policy citation included in SupportResponse."""
+
+    policy_id: str
+    policy_title: str
+    section: str
+    version: str
+    score: float
+    source_file: str
+
+
+class PolicyRetrievalResult(BaseModel):
+    """Result of a policy retrieval query."""
+
+    query: str
+    status: Literal["retrieved", "no_results", "failed", "skipped"]
+    chunks: list[PolicyChunk] = Field(default_factory=list)
+    error: str | None = None
+
+
 class InvestigationSummary(BaseModel):
-    """Evidence-grounded investigation summary produced at the end of Stage 1."""
+    """Evidence-grounded investigation summary produced at the end of Stage 1/2."""
 
     investigation_status: Literal["completed", "incomplete", "needs_clarification", "failed"]
     findings: list[str] = Field(default_factory=list)
@@ -93,3 +128,6 @@ class SupportResponse(BaseModel):
     unresolved_questions: list[str] = Field(default_factory=list)
     investigation_complete: bool = False
     tools_executed: list[str] = Field(default_factory=list)
+    policy_retrieval_status: str = "not_run"
+    retrieved_policies: list[PolicyReference] = Field(default_factory=list)
+    grounded_summary: str = ""

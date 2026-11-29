@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     llm_model_name: str = "@cf/mistralai/mistral-small-3.1-24b-instruct"
     llm_reasoning_model_name: str = "@cf/google/gemma-4-26b-a4b-it"
 
+    # Stage 2 Policy RAG (Qdrant + Local Embeddings)
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: SecretStr | None = None
+    qdrant_collection_name: str = "csra_policies"
+    embedding_model_name: str = "all-MiniLM-L6-v2"
+    rag_chunk_size: int = 500
+    rag_chunk_overlap: int = 80
+    rag_top_k: int = 4
+    rag_min_score: float = 0.25
+
 
 @lru_cache
 def get_settings() -> Settings:
