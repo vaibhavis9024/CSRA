@@ -7,13 +7,7 @@ import logging
 import os
 from typing import Any
 
-from csra.schemas.support import (
-    IssueAnalysis,
-    PolicyChunk,
-    ResolutionType,
-    SupportRequest,
-    ToolResult,
-)
+from csra.schemas.support import IssueAnalysis, SupportRequest, ToolResult
 from csra.utils.config import Settings, get_settings
 from evals.models.base import BaseModelAdapter
 from evals.models.cloudflare import CloudflareAdapter, build_cloudflare_base_url
@@ -77,24 +71,20 @@ Strict rules:
   }
 """
 
-INVESTIGATION_SUMMARY_PROMPT = """You are the evidence-grounded summarizer for CSRA (Customer Support Resolution Agent).
-Summarize ONLY factual findings directly supported by tool results and retrieved policy chunks.
+INVESTIGATION_SUMMARY_PROMPT = """You are the investigation summarizer for CSRA (Customer Support Resolution Agent).
+Summarize ONLY factual findings directly supported by the tool results gathered so far.
 
 Strict rules:
-- Clearly distinguish in evidence_summary:
-  1) Verified customer facts (from tool outputs)
-  2) Applicable policy information (citing retrieved chunks as [policy_id, section], e.g. [POL-PAY-001, Section 1: Payment Deducted but Order Unpaid])
-  3) Unresolved information (missing or unverified facts)
-- Cite ONLY policies actually present in retrieved_policies.
-- If policy_retrieval_status is "no_results", "failed", or retrieved_policies is empty, explicitly state that policy evidence was unavailable and NEVER invent policy rules.
-- Do NOT treat similarity scores as proof that a policy applies.
-- NEVER invent facts, make unsupported eligibility claims, or claim an action (refund, cancellation, replacement) was performed.
+- State factual findings supported by tool outputs.
+- Explicitly note unavailable, failed, or missing information.
+- NEVER invent facts, policies, or eligibility.
+- NEVER propose a resolution or claim an action (refund, cancellation, replacement) was performed.
 - Use investigation_status from: "completed", "incomplete", "needs_clarification", "failed".
 - Respond ONLY with valid JSON matching:
   {
     "investigation_status": "<completed|incomplete|needs_clarification|failed>",
     "findings": ["<factual finding>"],
-    "evidence_summary": "<concise grounded summary with policy citations when available>",
+    "evidence_summary": "<concise grounded summary>",
     "unresolved_questions": ["<string>"],
     "customer_information_required": ["<string>"],
     "investigation_complete": <true|false>
@@ -250,28 +240,14 @@ async def summarize_investigation(
     analysis: IssueAnalysis,
     tool_results: list[ToolResult],
     incomplete_reason: str | None = None,
-    retrieved_policies: list[PolicyChunk] | None = None,
-    policy_retrieval_status: str = "not_run",
 ) -> dict[str, Any]:
-    """Call the LLM to produce an evidence- and policy-grounded summary."""
-    policies_payload = [
-        {
-            "policy_id": p.policy_id,
-            "policy_title": p.policy_title,
-            "section": p.section,
-            "version": p.version,
-            "content": p.content,
-        }
-        for p in (retrieved_policies or [])
-    ]
+    """Call the LLM to produce an evidence-grounded investigation summary."""
     user_content = json.dumps(
         {
             "customer_message": message,
             "issue_analysis": analysis.model_dump(),
             "tool_results": [r.model_dump() for r in tool_results],
             "incomplete_reason": incomplete_reason,
-            "policy_retrieval_status": policy_retrieval_status,
-            "retrieved_policies": policies_payload,
         }
     )
     return await _call_json_llm(
@@ -279,74 +255,5 @@ async def summarize_investigation(
         session_id=session_id,
         step_name="summarize_investigation",
         system_prompt=INVESTIGATION_SUMMARY_PROMPT,
-        user_content=user_content,
-    )
-
-
-RESOLUTION_PROPOSAL_PROMPT = f"""You are the resolution proposal module for CSRA (Customer Support Resolution Agent).
-Based ONLY on verified investigation tool results and retrieved policy chunks, propose the safest next step.
-You are ONLY proposing a recommendation—NEVER claim an action was executed or guaranteed.
-
-Allowed resolution_type values:
-{", ".join(t.value for t in ResolutionType)}
-
-Strict rules:
-- Cite ONLY tool names from tool_results where success=true in evidence_references.
-- Cite ONLY policies actually present in retrieved_policies in policy_references.
-- If policy_retrieval_status is not "retrieved", policy_references MUST be [].
-- NEVER say "Your refund has been processed", "I cancelled your order", or "You are guaranteed a refund".
-- For high-risk, account security, conflicting evidence, or incomplete investigations, set requires_human_review=true.
-- Respond ONLY with valid JSON matching:
-  {{
-    "resolution_type": "<allowed_value>",
-    "recommended_action": "<concise recommended next step>",
-    "reason": "<grounded explanation>",
-    "customer_message": "<polite, accurate customer-facing message>",
-    "required_information": ["<string>"],
-    "evidence_references": [{{"tool_name": "<name>", "finding": "<fact>"}}],
-    "policy_references": [
-      {{
-        "policy_id": "<POL-...>",
-        "policy_title": "<title>",
-        "section": "<section>",
-        "version": "<version>",
-        "score": <float>,
-        "source_file": "<file>"
-      }}
-    ],
-    "requires_human_review": <true|false>,
-    "risk_level": "<low|medium|high>"
-  }}
-"""
-
-
-async def propose_resolution(
-    client: BaseModelAdapter,
-    session_id: str,
-    message: str,
-    analysis: IssueAnalysis,
-    tool_results: list[ToolResult],
-    retrieved_policies: list[PolicyChunk],
-    investigation_status: str,
-    policy_retrieval_status: str,
-    unresolved_questions: list[str],
-) -> dict[str, Any]:
-    """Call the LLM to generate a structured Stage 3 resolution proposal."""
-    user_content = json.dumps(
-        {
-            "customer_message": message,
-            "issue_analysis": analysis.model_dump(),
-            "investigation_status": investigation_status,
-            "tool_results": [r.model_dump() for r in tool_results],
-            "policy_retrieval_status": policy_retrieval_status,
-            "retrieved_policies": [p.model_dump() for p in retrieved_policies],
-            "unresolved_questions": unresolved_questions,
-        }
-    )
-    return await _call_json_llm(
-        client=client,
-        session_id=session_id,
-        step_name="propose_resolution",
-        system_prompt=RESOLUTION_PROPOSAL_PROMPT,
         user_content=user_content,
     )

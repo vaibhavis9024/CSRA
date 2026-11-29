@@ -1,4 +1,4 @@
-"""FastAPI routes for CSRA Stage 0, Stage 1, and Stage 2."""
+"""FastAPI routes for CSRA Stage 0 & Stage 1."""
 
 from __future__ import annotations
 
@@ -8,14 +8,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from csra.agent.graph import build_stage3_graph
+from csra.agent.graph import build_stage1_graph
 from csra.llm.client import LLMServiceError, create_llm_client
-from csra.rag.retriever import PolicyRetriever, get_policy_retriever
 from csra.schemas.support import (
     InvestigationSummary,
     IssueAnalysis,
-    PolicyChunk,
-    PolicyReference,
     SupportRequest,
     SupportResponse,
 )
@@ -58,13 +55,12 @@ async def handle_support_request(
     payload: SupportRequest,
     llm_client: Annotated[BaseModelAdapter, Depends(get_llm_client)],
     tool_registry: Annotated[ToolRegistry, Depends(get_tool_registry)],
-    policy_retriever: Annotated[PolicyRetriever, Depends(get_policy_retriever)],
 ) -> SupportResponse:
-    """Understand, investigate, and retrieve policies for a support request."""
+    """Understand and investigate an incoming customer support request."""
     start = time.perf_counter()
     logger.info("Workflow started for session=%s", payload.session_id)
 
-    graph = build_stage3_graph(llm_client, tool_registry, policy_retriever=policy_retriever)
+    graph = build_stage1_graph(llm_client, tool_registry)
     result = await graph.ainvoke(
         {
             "session_id": payload.session_id,
@@ -93,27 +89,13 @@ async def handle_support_request(
     analysis: IssueAnalysis = result["issue_analysis"]
     summary: InvestigationSummary | None = result.get("investigation_summary")
     tools_executed = [r.tool_name for r in result.get("tool_results", [])]
-    chunks: list[PolicyChunk] = result.get("retrieved_policy_chunks", [])
-    policy_refs = [
-        PolicyReference(
-            policy_id=c.policy_id,
-            policy_title=c.policy_title,
-            section=c.section,
-            version=c.version,
-            score=c.score,
-            source_file=c.source_file,
-        )
-        for c in chunks
-    ]
-    retrieval_status = result.get("policy_retrieval_status", "not_run")
 
     logger.info(
-        "Workflow completed for session=%s intent=%s inv_status=%s policy_status=%s policies=%d duration_ms=%.2f",
+        "Workflow completed for session=%s intent=%s status=%s tool_calls=%d duration_ms=%.2f",
         payload.session_id,
         analysis.primary_intent,
         summary.investigation_status if summary else "unknown",
-        retrieval_status,
-        len(policy_refs),
+        len(tools_executed),
         duration_ms,
     )
 
@@ -134,11 +116,4 @@ async def handle_support_request(
         unresolved_questions=summary.unresolved_questions if summary else [],
         investigation_complete=summary.investigation_complete if summary else False,
         tools_executed=tools_executed,
-        policy_retrieval_status=retrieval_status,
-        retrieved_policies=policy_refs,
-        grounded_summary=result.get("grounded_summary", ""),
-        resolution_proposal=result.get("resolution_proposal"),
-        proposal_validation_status=result.get("proposal_status", "not_run"),
-        requires_human_review=result.get("requires_human_review", False),
-        customer_message=result.get("customer_message", ""),
     )
