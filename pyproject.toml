@@ -17,8 +17,6 @@ dependencies = [
     "httpx",
     "langgraph",
     "langchain-core",
-    "qdrant-client",
-    "sentence-transformers",
 ]
 
 [project.optional-dependencies]
