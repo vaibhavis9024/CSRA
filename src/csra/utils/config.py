@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     # Cloudflare Workers AI
     cloudflare_api_key: SecretStr | None = None
+    cloudflare_api_token: SecretStr | None = None
     cloudflare_account_id: str | None = None
     cloudflare_base_url: str | None = None
 
