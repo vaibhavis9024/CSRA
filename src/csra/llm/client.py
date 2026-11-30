@@ -117,6 +117,7 @@ def create_llm_client(settings: Settings | None = None) -> CloudflareAdapter:
         os.getenv("CLOUDFLARE_API_KEY")
         or os.getenv("CLOUDFLARE_API_TOKEN")
         or (cfg.cloudflare_api_key.get_secret_value() if cfg.cloudflare_api_key else None)
+        or (cfg.cloudflare_api_token.get_secret_value() if cfg.cloudflare_api_token else None)
     )
     if not api_key:
         raise LLMServiceError(
