@@ -46,3 +46,7 @@ temp/
 # Evaluation results (keep .gitkeep, exclude generated runs)
 data/evals/results/*
 !data/evals/results/.gitkeep
+
+# Local Qdrant runtime files
+data/qdrant/.lock
+data/qdrant/meta.json
