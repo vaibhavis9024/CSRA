@@ -28,6 +28,8 @@ class IssueAnalysis(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
     needs_clarification: bool = False
     confidence: float = Field(..., ge=0.0, le=1.0)
+    risk_flags: list[str] = Field(default_factory=list)
+    mandatory_escalation: bool = False
 
 
 class ToolRequest(BaseModel):
@@ -59,6 +61,7 @@ class ToolResult(BaseModel):
         "invalid_arguments",
         "unknown_tool",
         "execution_error",
+        "dependency_blocked",
     ] | None = None
     data: dict[str, Any] | None = None
     error: str | None = None
@@ -150,6 +153,13 @@ class EvidenceReference(BaseModel):
     finding: str = Field(..., min_length=1)
 
 
+class MissingField(BaseModel):
+    """Structured missing-information entry requested from the customer."""
+
+    field: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)
+
+
 class ResolutionProposal(BaseModel):
     """Structured Stage 3 resolution proposal (recommendation only, never executed)."""
 
@@ -159,6 +169,7 @@ class ResolutionProposal(BaseModel):
     reason: str = Field(..., min_length=1)
     customer_message: str = Field(..., min_length=1)
     required_information: list[str] = Field(default_factory=list)
+    missing_fields: list[MissingField] = Field(default_factory=list)
     evidence_references: list[EvidenceReference] = Field(default_factory=list)
     policy_references: list[PolicyReference] = Field(default_factory=list)
     requires_human_review: bool = False
@@ -172,8 +183,11 @@ class ProposalValidationResult(BaseModel):
     validation_status: ValidationStatus
     validation_errors: list[str] = Field(default_factory=list)
     validation_warnings: list[str] = Field(default_factory=list)
+    reason_codes: list[str] = Field(default_factory=list)
     requires_human_review: bool = False
     review_reasons: list[str] = Field(default_factory=list)
+    repair_attempts: int = 0
+    fallback_reason: str | None = None
     validated_proposal: ResolutionProposal | None = None
 
 
@@ -189,6 +203,8 @@ class SupportResponse(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
     needs_clarification: bool = False
     confidence: float = Field(..., ge=0.0, le=1.0)
+    risk_flags: list[str] = Field(default_factory=list)
+    mandatory_escalation: bool = False
     processing_status: str
     investigation_status: str = "completed"
     findings: list[str] = Field(default_factory=list)

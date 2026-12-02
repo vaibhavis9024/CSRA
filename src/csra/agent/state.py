@@ -46,6 +46,9 @@ class SupportAgentState(TypedDict, total=False):
 
     # Stage 3 resolution proposal & validation state
     raw_proposal: dict[str, Any] | None
+    repaired_raw_proposal: dict[str, Any] | None
+    repair_attempts: int
+    fallback_reason: str | None
     resolution_proposal: ResolutionProposal | None
     proposal_validation: ProposalValidationResult | None
     proposal_status: str

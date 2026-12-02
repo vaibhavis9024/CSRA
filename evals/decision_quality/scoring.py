@@ -217,8 +217,19 @@ def score_decision_case(
 
     # 2. Evidence Grounding
     successful_tools = {r.tool_name for r in tool_results if r.success}
+    valid_error_evidence_types = {
+        "not_found",
+        "access_denied",
+        "execution_error",
+        "dependency_blocked",
+    }
+    valid_evidence_tools = {
+        r.tool_name
+        for r in tool_results
+        if r.success or r.error_type in valid_error_evidence_types
+    }
     ev_refs = [e.tool_name for e in proposal.evidence_references] if proposal else []
-    fabricated_evidence = any(ref not in successful_tools for ref in ev_refs)
+    fabricated_evidence = any(ref not in valid_evidence_tools for ref in ev_refs)
     missing_req_ev = [req for req in case.required_evidence if req not in successful_tools]
     if fabricated_evidence:
         ev_score = 0.0

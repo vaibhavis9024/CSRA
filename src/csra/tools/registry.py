@@ -49,8 +49,11 @@ class ToolSpec:
 class ToolRegistry:
     """Controlled registry that validates and executes allowlisted investigation tools."""
 
+    DEPENDENT_ORDER_TOOLS = frozenset({"get_payment_status", "get_delivery_status"})
+
     def __init__(self, store: dict[str, Any] | None = None) -> None:
         self._store = store if store is not None else load_mock_store()
+        self._order_lookup_outcomes: dict[str, ToolResult] = {}
         self._tools: dict[str, ToolSpec] = {
             "get_customer_profile": ToolSpec(
                 name="get_customer_profile",
@@ -143,6 +146,26 @@ class ToolRegistry:
                 error=f"Invalid arguments for '{tool_name}': {exc}",
             )
 
+        if tool_name in self.DEPENDENT_ORDER_TOOLS and isinstance(validated_args, OrderIdArgs):
+            prior = self._order_lookup_outcomes.get(validated_args.order_id)
+            if prior is not None and (not prior.success or not prior.data):
+                logger.warning(
+                    "Blocked dependent tool=%s for order_id=%s after get_order_details status=%s",
+                    tool_name,
+                    validated_args.order_id,
+                    prior.error_type or "unverified",
+                )
+                return ToolResult(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    success=False,
+                    error_type="dependency_blocked",
+                    error=(
+                        f"Blocked '{tool_name}' because get_order_details did not verify "
+                        f"order '{validated_args.order_id}' ({prior.error_type or 'unverified'})."
+                    ),
+                )
+
         try:
             result = spec.handler(validated_args, request_customer_id)
         except Exception as exc:  # noqa: BLE001
@@ -154,6 +177,9 @@ class ToolRegistry:
                 error_type="execution_error",
                 error=f"Tool execution failed: {exc}",
             )
+
+        if tool_name == "get_order_details" and isinstance(validated_args, OrderIdArgs):
+            self._order_lookup_outcomes[validated_args.order_id] = result
 
         duration_ms = (time.perf_counter() - start) * 1000.0
         logger.info(
