@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     rag_top_k: int = 4
     rag_min_score: float = 0.25
 
+    # LangSmith Observability & Evaluation Tracing (optional)
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "csra-stage3-evals"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+
 
 @lru_cache
 def get_settings() -> Settings:

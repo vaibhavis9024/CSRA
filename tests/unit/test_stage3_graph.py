@@ -192,8 +192,11 @@ async def test_stage3_rejects_fabricated_policy_and_falls_back_safely() -> None:
     })
     await adapter.aclose()
 
-    assert result["proposal_status"] == "rejected"
-    assert result["resolution_proposal"] is None
+    assert result["proposal_status"] == "requires_review"
+    assert result["resolution_proposal"] is not None
+    assert result["resolution_proposal"].resolution_type.value == "human_escalation"
+    assert result["fallback_reason"] == "proposal_validation_failed"
+    assert result["repair_attempts"] == 1
     assert result["requires_human_review"] is True
     assert "support specialist" in result["customer_message"].lower()
 
@@ -259,6 +262,9 @@ async def test_stage3_proposal_llm_failure_handled_safely() -> None:
     })
     await adapter.aclose()
 
-    assert result["proposal_status"] == "rejected"
+    assert result["proposal_status"] == "requires_review"
+    assert result["resolution_proposal"] is not None
+    assert result["resolution_proposal"].resolution_type.value == "human_escalation"
+    assert result["fallback_reason"] == "proposal_validation_failed"
     assert result["requires_human_review"] is True
 

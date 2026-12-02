@@ -10,12 +10,17 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from csra.agent.state import SupportAgentState
-from csra.agent.validator import validate_resolution_proposal
+from csra.agent.validator import (
+    build_safe_escalation_fallback,
+    detect_mandatory_risk_intents,
+    validate_resolution_proposal,
+)
 from csra.llm.client import (
     LLMServiceError,
     analyze_support_request,
     plan_investigation,
     propose_resolution,
+    repair_resolution_proposal,
     summarize_investigation,
 )
 from csra.rag.retriever import PolicyRetriever, build_policy_query
@@ -33,9 +38,27 @@ from evals.models.base import BaseModelAdapter
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_ITERATIONS = 5
-DEFAULT_MAX_TOOL_CALLS = 8
+DEFAULT_MAX_ITERATIONS = 3
+DEFAULT_MAX_TOOL_CALLS = 6
 DEFAULT_MAX_TOOLS_PER_PLAN = 3
+
+POLICY_KEYWORDS_RE = (
+    "refund",
+    "return",
+    "cancel",
+    "replace",
+    "warranty",
+    "fee",
+    "policy",
+    "exception",
+    "credit",
+    "compensation",
+    "deducted",
+    "unpaid",
+    "delay",
+    "hacked",
+    "fraud",
+)
 
 
 def _call_signature(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -93,6 +116,20 @@ def _build_understanding_nodes(llm_client: BaseModelAdapter) -> tuple[Any, Any]:
             analysis = IssueAnalysis.model_validate(raw)
             if analysis.order_id is None and state.get("order_id"):
                 analysis = analysis.model_copy(update={"order_id": state["order_id"]})
+            risk_flags = detect_mandatory_risk_intents(state.get("message", ""))
+            if risk_flags:
+                logger.info(
+                    "Deterministic risk-intent override for session=%s flags=%s",
+                    session_id,
+                    risk_flags,
+                )
+                analysis = analysis.model_copy(
+                    update={
+                        "risk_flags": risk_flags,
+                        "mandatory_escalation": True,
+                        "needs_clarification": False,
+                    }
+                )
             return {"issue_analysis": analysis, "processing_status": "analyzed"}
         except ValidationError as exc:
             logger.warning("Structured output validation failed for session=%s: %s", session_id, exc)
@@ -198,7 +235,11 @@ def build_stage1_graph(
         limit_reached = False
         incomplete_reason = state.get("incomplete_reason")
 
-        for req in plan.tool_requests[:max_tools_per_plan]:
+        ordered_requests = sorted(
+            plan.tool_requests[:max_tools_per_plan],
+            key=lambda r: 0 if r.tool_name == "get_order_details" else 1,
+        )
+        for req in ordered_requests:
             if call_count >= max_tool_calls:
                 limit_reached = True
                 incomplete_reason = f"Reached maximum tool calls ({max_tool_calls})."
@@ -227,16 +268,44 @@ def build_stage1_graph(
             "incomplete_reason": incomplete_reason,
         }
 
+    def _order_lookup_blocked_or_missing(state: SupportAgentState) -> bool:
+        return any(
+            r.tool_name == "get_order_details"
+            and not r.success
+            and r.error_type in ("not_found", "access_denied")
+            for r in state.get("tool_results", [])
+        )
+
+    def _should_retrieve_policies(state: SupportAgentState) -> bool:
+        if _order_lookup_blocked_or_missing(state):
+            return False
+        analysis: IssueAnalysis | None = state.get("issue_analysis")
+        if analysis is None:
+            return True
+        if analysis.mandatory_escalation or analysis.risk_flags:
+            return True
+        msg_lower = state.get("message", "").lower()
+        if any(kw in msg_lower for kw in POLICY_KEYWORDS_RE):
+            return True
+        if analysis.primary_intent in {"order_issue", "account_issue", "unknown_or_ambiguous"}:
+            return False
+        if analysis.primary_intent == "payment_issue":
+            return False
+        return True
+
     def check_evidence(state: SupportAgentState) -> str:
+        if _order_lookup_blocked_or_missing(state):
+            return "retrieve_policies" if _should_retrieve_policies(state) else "generate_summary"
         plan = state.get("investigation_plan")
+        next_node = "retrieve_policies" if _should_retrieve_policies(state) else "generate_summary"
         if plan is None or state.get("limit_reached"):
-            return "retrieve_policies"
+            return next_node
         if plan.investigation_complete or plan.missing_information or not plan.tool_requests:
-            return "retrieve_policies"
+            return next_node
         if state.get("iteration_count", 0) >= max_iterations:
-            return "retrieve_policies"
+            return next_node
         if state.get("tool_call_count", 0) >= max_tool_calls:
-            return "retrieve_policies"
+            return next_node
         return "continue"
 
     async def retrieve_policies(state: SupportAgentState) -> dict[str, Any]:
@@ -270,7 +339,10 @@ def build_stage1_graph(
         tool_results = state.get("tool_results", [])
         incomplete_reason = state.get("incomplete_reason")
         retrieved_chunks = state.get("retrieved_policy_chunks", [])
-        retrieval_status = state.get("policy_retrieval_status", "not_run")
+        retrieval_status = state.get(
+            "policy_retrieval_status",
+            "not_run" if analysis.needs_clarification else "skipped",
+        )
 
         if analysis.needs_clarification:
             summary = InvestigationSummary(
@@ -285,6 +357,7 @@ def build_stage1_graph(
                 "investigation_summary": summary,
                 "investigation_status": summary.investigation_status,
                 "grounded_summary": summary.evidence_summary,
+                "policy_retrieval_status": retrieval_status,
                 "processing_status": "investigated",
             }
 
@@ -308,6 +381,7 @@ def build_stage1_graph(
                 "investigation_summary": summary,
                 "investigation_status": summary.investigation_status,
                 "grounded_summary": summary.evidence_summary,
+                "policy_retrieval_status": retrieval_status,
                 "processing_status": "investigated",
             }
         except (LLMServiceError, ValidationError) as exc:
@@ -382,30 +456,100 @@ def build_stage1_graph(
 
     async def validate_proposal_step(state: SupportAgentState) -> dict[str, Any]:
         session_id = state["session_id"]
+        analysis: IssueAnalysis | None = state.get("issue_analysis")
+        tool_results = state.get("tool_results", [])
+        retrieved_chunks = state.get("retrieved_policy_chunks", [])
+        inv_status = state.get("investigation_status", "incomplete")
+        pol_status = state.get("policy_retrieval_status", "not_run")
+        raw_proposal = state.get("raw_proposal")
+
         validation = validate_resolution_proposal(
-            raw_proposal=state.get("raw_proposal"),
-            tool_results=state.get("tool_results", []),
-            retrieved_chunks=state.get("retrieved_policy_chunks", []),
-            investigation_status=state.get("investigation_status", "incomplete"),
-            policy_retrieval_status=state.get("policy_retrieval_status", "not_run"),
-            issue_analysis=state.get("issue_analysis"),
+            raw_proposal=raw_proposal,
+            tool_results=tool_results,
+            retrieved_chunks=retrieved_chunks,
+            investigation_status=inv_status,
+            policy_retrieval_status=pol_status,
+            issue_analysis=analysis,
             session_id=session_id,
+            customer_request=state.get("message"),
         )
+
+        repaired_raw: dict[str, Any] | None = None
+        repair_attempts = 0
+        fallback_reason: str | None = None
+
+        if not validation.is_valid:
+            logger.warning(
+                "Proposal rejected for session=%s reason_codes=%s errors=%s inv_status=%s pol_status=%s raw_type=%s",
+                session_id,
+                validation.reason_codes,
+                validation.validation_errors,
+                inv_status,
+                pol_status,
+                raw_proposal.get("resolution_type") if isinstance(raw_proposal, dict) else None,
+            )
+            if analysis is not None and not analysis.needs_clarification:
+                repair_attempts = 1
+                try:
+                    repaired_raw = await repair_resolution_proposal(
+                        client=llm_client,
+                        session_id=session_id,
+                        message=state.get("message", ""),
+                        analysis=analysis,
+                        tool_results=tool_results,
+                        retrieved_policies=retrieved_chunks,
+                        investigation_status=inv_status,
+                        policy_retrieval_status=pol_status,
+                        original_proposal=raw_proposal,
+                        validation_errors=validation.validation_errors,
+                        reason_codes=validation.reason_codes,
+                    )
+                    validation = validate_resolution_proposal(
+                        raw_proposal=repaired_raw,
+                        tool_results=tool_results,
+                        retrieved_chunks=retrieved_chunks,
+                        investigation_status=inv_status,
+                        policy_retrieval_status=pol_status,
+                        issue_analysis=analysis,
+                        session_id=session_id,
+                        customer_request=state.get("message"),
+                    )
+                except LLMServiceError as exc:
+                    logger.warning("Proposal repair failed for session=%s: %s", session_id, exc)
+
+            if not validation.is_valid:
+                _, validation = build_safe_escalation_fallback(
+                    session_id=session_id,
+                    issue_analysis=analysis,
+                    tool_results=tool_results,
+                    validation_errors=validation.validation_errors,
+                    reason_codes=validation.reason_codes,
+                    repair_attempts=repair_attempts,
+                )
+                fallback_reason = validation.fallback_reason
+            else:
+                validation = validation.model_copy(update={"repair_attempts": repair_attempts})
+
         logger.info(
-            "Node 'validate_proposal' completed for session=%s status=%s human_review=%s",
+            "Node 'validate_proposal' completed for session=%s status=%s human_review=%s repair_attempts=%d fallback=%s",
             session_id,
             validation.validation_status.value,
             validation.requires_human_review,
+            repair_attempts,
+            fallback_reason,
         )
-        if validation.is_valid and validation.validated_proposal is not None:
-            customer_msg = validation.validated_proposal.customer_message
-        else:
-            customer_msg = (
-                "I was unable to produce a validated recommendation automatically. "
-                "This issue should be reviewed by a support specialist."
+        customer_msg = (
+            validation.validated_proposal.customer_message
+            if validation.validated_proposal is not None
+            else (
+                "I am escalating your request to a support specialist for review."
             )
+        )
 
         return {
+            "repaired_raw_proposal": repaired_raw,
+            "repair_attempts": repair_attempts,
+            "fallback_reason": fallback_reason,
             "proposal_validation": validation,
             "resolution_proposal": validation.validated_proposal,
             "proposal_status": validation.validation_status.value,
@@ -440,6 +584,7 @@ def build_stage1_graph(
         {
             "continue": "plan_investigation",
             "retrieve_policies": "retrieve_policies",
+            "generate_summary": "generate_summary",
         },
     )
     graph.add_edge("retrieve_policies", "generate_summary")

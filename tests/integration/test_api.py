@@ -224,7 +224,7 @@ def test_support_endpoint_unauthorized_order_handled_safely() -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["investigation_status"] == "incomplete"
-    assert data["policy_retrieval_status"] == "failed"
+    assert data["policy_retrieval_status"] in ("failed", "skipped")
     assert data["proposal_validation_status"] == "needs_information"
     assert "customer_999" not in json.dumps(data)
 
