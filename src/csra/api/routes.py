@@ -6,12 +6,14 @@ import logging
 import time
 from typing import Annotated
 
+from evals.models.base import BaseModelAdapter
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from csra.agent.graph import build_stage3_graph
+from csra.agent.graph import build_stage4_graph
 from csra.llm.client import LLMServiceError, create_llm_client
 from csra.rag.retriever import PolicyRetriever, get_policy_retriever
 from csra.schemas.support import (
+    ActionLifecycleStatus,
     InvestigationSummary,
     IssueAnalysis,
     PolicyChunk,
@@ -19,8 +21,8 @@ from csra.schemas.support import (
     SupportRequest,
     SupportResponse,
 )
+from csra.tools.execution import ActionExecutor
 from csra.tools.registry import ToolRegistry, get_tool_registry
-from evals.models.base import BaseModelAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +66,13 @@ async def handle_support_request(
     start = time.perf_counter()
     logger.info("Workflow started for session=%s", payload.session_id)
 
-    graph = build_stage3_graph(llm_client, tool_registry, policy_retriever=policy_retriever)
+    executor = ActionExecutor(store=tool_registry._store)
+    graph = build_stage4_graph(
+        llm_client,
+        tool_registry,
+        policy_retriever=policy_retriever,
+        action_executor=executor,
+    )
     result = await graph.ainvoke(
         {
             "session_id": payload.session_id,
@@ -141,4 +149,12 @@ async def handle_support_request(
         proposal_validation_status=result.get("proposal_status", "not_run"),
         requires_human_review=result.get("requires_human_review", False),
         customer_message=result.get("customer_message", ""),
+        action_lifecycle_status=result.get(
+            "action_lifecycle_status", ActionLifecycleStatus.NOT_APPLICABLE.value
+        ),
+        action_request=result.get("action_request"),
+        authorization_result=result.get("authorization_result"),
+        action_execution_result=result.get("action_execution_result"),
+        verification_result=result.get("verification_result"),
+        pending_approval=result.get("pending_approval", False),
     )
