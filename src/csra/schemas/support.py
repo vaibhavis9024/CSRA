@@ -191,6 +191,99 @@ class ProposalValidationResult(BaseModel):
     validated_proposal: ResolutionProposal | None = None
 
 
+class ActionLifecycleStatus(StrEnum):
+    """Explicit Stage 4 action lifecycle states."""
+
+    NOT_APPLICABLE = "not_applicable"
+    ACTION_REQUESTED = "action_requested"
+    AUTHORIZED = "authorized"
+    APPROVAL_REQUIRED = "approval_required"
+    REJECTED = "rejected"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    POLICY_VIOLATION = "policy_violation"
+    OWNERSHIP_DENIED = "ownership_denied"
+    EXECUTING = "executing"
+    VERIFYING = "verifying"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    VERIFICATION_FAILED = "verification_failed"
+
+
+class ActionType(StrEnum):
+    """Strictly allowlisted simulated customer-impacting actions."""
+
+    INITIATE_REFUND = "initiate_refund"
+    CANCEL_ORDER = "cancel_order"
+    INITIATE_REPLACEMENT = "initiate_replacement"
+
+
+class AuthorizationStatus(StrEnum):
+    """Deterministic Stage 4 authorization outcomes."""
+
+    AUTHORIZED = "authorized"
+    APPROVAL_REQUIRED = "approval_required"
+    REJECTED = "rejected"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    POLICY_VIOLATION = "policy_violation"
+    OWNERSHIP_DENIED = "ownership_denied"
+
+
+class ActionRequest(BaseModel):
+    """Application-generated, allowlisted action request derived from a validated proposal."""
+
+    action_id: str = Field(..., min_length=1)
+    action_type: ActionType
+    trusted_customer_id: str = Field(..., min_length=1)
+    order_id: str = Field(..., min_length=1)
+    payment_id: str | None = None
+    transaction_ref: str | None = None
+    source_proposal_id: str = Field(..., min_length=1)
+    source_resolution_type: ResolutionType
+    evidence_references: list[EvidenceReference] = Field(default_factory=list)
+    policy_references: list[PolicyReference] = Field(default_factory=list)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    requested_amount: float | None = None
+    idempotency_key: str = Field(..., min_length=1)
+    authorization_status: str = "pending"
+
+
+class AuthorizationResult(BaseModel):
+    """Structured outcome of the deterministic Stage 4 authorization engine."""
+
+    status: AuthorizationStatus
+    allowed: bool
+    reason_codes: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    requires_approval: bool = False
+    action_id: str | None = None
+    evaluated_evidence: list[str] = Field(default_factory=list)
+    evaluated_policies: list[str] = Field(default_factory=list)
+
+
+class ActionExecutionResult(BaseModel):
+    """Structured outcome from a simulated write tool execution."""
+
+    action_id: str
+    action_type: ActionType
+    idempotency_key: str
+    success: bool
+    duplicate_prevented: bool = False
+    status: Literal["completed", "failed", "duplicate_returned"]
+    updated_record: dict[str, Any] | None = None
+    error: str | None = None
+    executed_at: str
+
+
+class VerificationResult(BaseModel):
+    """Independent post-execution verification result against the mock store."""
+
+    status: Literal["verified", "verification_failed", "inconclusive"]
+    expected_state: dict[str, Any] = Field(default_factory=dict)
+    observed_state: dict[str, Any] = Field(default_factory=dict)
+    record_references: list[str] = Field(default_factory=list)
+    failure_reason: str | None = None
+
+
 class SupportResponse(BaseModel):
     """API response returned by POST /api/v1/support."""
 
@@ -219,3 +312,9 @@ class SupportResponse(BaseModel):
     proposal_validation_status: str = "not_run"
     requires_human_review: bool = False
     customer_message: str = ""
+    action_lifecycle_status: str = ActionLifecycleStatus.NOT_APPLICABLE.value
+    action_request: ActionRequest | None = None
+    authorization_result: AuthorizationResult | None = None
+    action_execution_result: ActionExecutionResult | None = None
+    verification_result: VerificationResult | None = None
+    pending_approval: bool = False

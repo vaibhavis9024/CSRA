@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from csra.schemas.support import (
+    ActionExecutionResult,
+    ActionRequest,
+    AuthorizationResult,
     InvestigationPlan,
     InvestigationSummary,
     IssueAnalysis,
@@ -12,6 +15,7 @@ from csra.schemas.support import (
     ProposalValidationResult,
     ResolutionProposal,
     ToolResult,
+    VerificationResult,
 )
 
 
@@ -55,6 +59,14 @@ class SupportAgentState(TypedDict, total=False):
     requires_human_review: bool
     review_reasons: list[str]
     customer_message: str
+
+    # Stage 4 action authorization, execution & verification state
+    action_lifecycle_status: str
+    action_request: ActionRequest | None
+    authorization_result: AuthorizationResult | None
+    action_execution_result: ActionExecutionResult | None
+    verification_result: VerificationResult | None
+    pending_approval: bool
 
     processing_status: str
     error: str | None

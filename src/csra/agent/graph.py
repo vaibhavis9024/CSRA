@@ -9,6 +9,7 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
+from csra.agent.authorizer import authorize_action, build_action_request
 from csra.agent.state import SupportAgentState
 from csra.agent.validator import (
     build_safe_escalation_fallback,
@@ -25,6 +26,9 @@ from csra.llm.client import (
 )
 from csra.rag.retriever import PolicyRetriever, build_policy_query
 from csra.schemas.support import (
+    ActionLifecycleStatus,
+    ActionType,
+    AuthorizationStatus,
     InvestigationPlan,
     InvestigationSummary,
     IssueAnalysis,
@@ -33,6 +37,7 @@ from csra.schemas.support import (
     SupportRequest,
     ToolResult,
 )
+from csra.tools.execution import ActionExecutor, verify_action_execution
 from csra.tools.registry import ToolRegistry
 from evals.models.base import BaseModelAdapter
 
@@ -166,8 +171,10 @@ def build_stage1_graph(
     max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
     policy_retriever: PolicyRetriever | None = None,
     include_proposal: bool = False,
+    include_action_execution: bool = False,
+    action_executor: ActionExecutor | None = None,
 ) -> Any:
-    """Compile the Stage 1/2/3 bounded investigation + policy retrieval + proposal workflow."""
+    """Compile the Stage 1/2/3/4 bounded investigation + RAG + proposal + action workflow."""
     understand_request, validate_output = _build_understanding_nodes(llm_client)
 
     def route_after_understanding(state: SupportAgentState) -> str:
@@ -589,12 +596,174 @@ def build_stage1_graph(
     )
     graph.add_edge("retrieve_policies", "generate_summary")
 
+    executor = action_executor or ActionExecutor(store=tool_registry._store)
+
+    async def build_action_request_step(state: SupportAgentState) -> dict[str, Any]:
+        req, early_auth = build_action_request(
+            proposal=state.get("resolution_proposal"),
+            validation=state.get("proposal_validation"),
+            trusted_customer_id=state["customer_id"],
+            order_id_from_state=state.get("order_id"),
+            tool_results=state.get("tool_results", []),
+        )
+        if req is None and early_auth is None:
+            return {
+                "action_lifecycle_status": ActionLifecycleStatus.NOT_APPLICABLE.value,
+                "action_request": None,
+                "authorization_result": None,
+                "pending_approval": False,
+            }
+        if req is None and early_auth is not None:
+            return {
+                "action_lifecycle_status": early_auth.status.value,
+                "action_request": None,
+                "authorization_result": early_auth,
+                "pending_approval": False,
+            }
+        return {
+            "action_lifecycle_status": ActionLifecycleStatus.ACTION_REQUESTED.value,
+            "action_request": req,
+            "pending_approval": False,
+        }
+
+    async def authorize_action_step(state: SupportAgentState) -> dict[str, Any]:
+        req = state.get("action_request")
+        if req is None:
+            return {}
+        auth_res = authorize_action(
+            action_request=req,
+            proposal=state.get("resolution_proposal"),
+            validation=state.get("proposal_validation"),
+            tool_results=state.get("tool_results", []),
+            retrieved_chunks=state.get("retrieved_policy_chunks", []),
+            policy_retrieval_status=state.get("policy_retrieval_status", "not_run"),
+            investigation_status=state.get("investigation_status", "incomplete"),
+            issue_analysis=state.get("issue_analysis"),
+            store=executor.store,
+        )
+        updated_req = req.model_copy(update={"authorization_status": auth_res.status.value})
+        pending = auth_res.status == AuthorizationStatus.APPROVAL_REQUIRED
+        needs_review = bool(state.get("requires_human_review", False)) or auth_res.requires_approval
+        return {
+            "action_request": updated_req,
+            "authorization_result": auth_res,
+            "action_lifecycle_status": auth_res.status.value,
+            "pending_approval": pending,
+            "requires_human_review": needs_review,
+        }
+
+    def route_after_authorization(state: SupportAgentState) -> str:
+        auth_res = state.get("authorization_result")
+        req = state.get("action_request")
+        if (
+            req is not None
+            and auth_res is not None
+            and auth_res.allowed
+            and auth_res.status == AuthorizationStatus.AUTHORIZED
+        ):
+            return "execute"
+        return "finalize"
+
+    async def execute_action_step(state: SupportAgentState) -> dict[str, Any]:
+        req = state["action_request"]
+        auth_res = state["authorization_result"]
+        assert req is not None and auth_res is not None
+        exec_res = executor.execute_authorized(req, auth_res)
+        lifecycle = (
+            ActionLifecycleStatus.VERIFYING.value
+            if exec_res.success
+            else ActionLifecycleStatus.FAILED.value
+        )
+        return {
+            "action_execution_result": exec_res,
+            "action_lifecycle_status": lifecycle,
+            "requires_human_review": state.get("requires_human_review", False) or not exec_res.success,
+        }
+
+    async def verify_action_step(state: SupportAgentState) -> dict[str, Any]:
+        req = state["action_request"]
+        exec_res = state["action_execution_result"]
+        assert req is not None and exec_res is not None
+        ver_res = verify_action_execution(req, exec_res, executor.store)
+        if ver_res.status == "verified":
+            return {
+                "verification_result": ver_res,
+                "action_lifecycle_status": ActionLifecycleStatus.COMPLETED.value,
+            }
+        return {
+            "verification_result": ver_res,
+            "action_lifecycle_status": ActionLifecycleStatus.VERIFICATION_FAILED.value,
+            "requires_human_review": True,
+        }
+
+    async def finalize_action_response_step(state: SupportAgentState) -> dict[str, Any]:
+        lifecycle = state.get("action_lifecycle_status", ActionLifecycleStatus.NOT_APPLICABLE.value)
+        req = state.get("action_request")
+        action_labels = {
+            ActionType.INITIATE_REFUND: "refund initiation",
+            ActionType.CANCEL_ORDER: "order cancellation",
+            ActionType.INITIATE_REPLACEMENT: "replacement initiation",
+        }
+        action_label = action_labels.get(req.action_type, "requested action") if req else "requested action"
+        order_ref = f" for order {req.order_id}" if req else ""
+
+        if lifecycle == ActionLifecycleStatus.COMPLETED.value:
+            msg = (
+                f"Your simulated {action_label}{order_ref} has been completed and verified."
+            )
+            return {"customer_message": msg}
+        if lifecycle == ActionLifecycleStatus.APPROVAL_REQUIRED.value:
+            msg = (
+                f"Your request for {action_label}{order_ref} requires specialist approval "
+                "and is currently pending review. No changes have been applied yet."
+            )
+            return {"customer_message": msg, "pending_approval": True, "requires_human_review": True}
+        if lifecycle in (
+            ActionLifecycleStatus.FAILED.value,
+            ActionLifecycleStatus.VERIFICATION_FAILED.value,
+        ):
+            msg = (
+                f"We could not complete and verify the {action_label}{order_ref} automatically. "
+                "Your request has been escalated to a support specialist for review."
+            )
+            return {"customer_message": msg, "requires_human_review": True}
+        if lifecycle in (
+            ActionLifecycleStatus.POLICY_VIOLATION.value,
+            ActionLifecycleStatus.OWNERSHIP_DENIED.value,
+        ):
+            msg = (
+                f"We cannot perform {action_label}{order_ref} under our policy or verification rules. "
+                "Please contact a support specialist if you need further assistance."
+            )
+            return {"customer_message": msg}
+        return {}
+
     if include_proposal:
         graph.add_node("propose_resolution", propose_step)
         graph.add_node("validate_proposal", validate_proposal_step)
         graph.add_edge("generate_summary", "propose_resolution")
         graph.add_edge("propose_resolution", "validate_proposal")
-        graph.add_edge("validate_proposal", END)
+        if include_action_execution:
+            graph.add_node("build_action_request", build_action_request_step)
+            graph.add_node("authorize_action", authorize_action_step)
+            graph.add_node("execute_action", execute_action_step)
+            graph.add_node("verify_action", verify_action_step)
+            graph.add_node("finalize_action_response", finalize_action_response_step)
+            graph.add_edge("validate_proposal", "build_action_request")
+            graph.add_edge("build_action_request", "authorize_action")
+            graph.add_conditional_edges(
+                "authorize_action",
+                route_after_authorization,
+                {
+                    "execute": "execute_action",
+                    "finalize": "finalize_action_response",
+                },
+            )
+            graph.add_edge("execute_action", "verify_action")
+            graph.add_edge("verify_action", "finalize_action_response")
+            graph.add_edge("finalize_action_response", END)
+        else:
+            graph.add_edge("validate_proposal", END)
     else:
         graph.add_edge("generate_summary", END)
 
@@ -618,4 +787,27 @@ def build_stage3_graph(
         max_tools_per_plan=max_tools_per_plan,
         policy_retriever=policy_retriever,
         include_proposal=True,
+    )
+
+
+def build_stage4_graph(
+    llm_client: BaseModelAdapter,
+    tool_registry: ToolRegistry,
+    policy_retriever: PolicyRetriever | None = None,
+    action_executor: ActionExecutor | None = None,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+    max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
+) -> Any:
+    """Compile the full Stage 4 workflow including action authorization, execution & verification."""
+    return build_stage1_graph(
+        llm_client=llm_client,
+        tool_registry=tool_registry,
+        max_iterations=max_iterations,
+        max_tool_calls=max_tool_calls,
+        max_tools_per_plan=max_tools_per_plan,
+        policy_retriever=policy_retriever,
+        include_proposal=True,
+        include_action_execution=True,
+        action_executor=action_executor,
     )
