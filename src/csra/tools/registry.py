@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -19,6 +19,9 @@ from csra.tools.investigation import (
     get_payment_status,
 )
 from csra.tools.mock_data import load_mock_store
+
+if TYPE_CHECKING:
+    from csra.persistence.repository import CSRARepository
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +54,16 @@ class ToolRegistry:
 
     DEPENDENT_ORDER_TOOLS = frozenset({"get_payment_status", "get_delivery_status"})
 
-    def __init__(self, store: dict[str, Any] | None = None) -> None:
-        self._store = store if store is not None else load_mock_store()
+    def __init__(
+        self,
+        store: dict[str, Any] | None = None,
+        repo: CSRARepository | None = None,
+    ) -> None:
+        self._repo = repo
+        self._explicit_store = store
+        self._store = store if store is not None else (
+            repo.snapshot_store() if repo is not None else load_mock_store()
+        )
         self._order_lookup_outcomes: dict[str, ToolResult] = {}
         self._tools: dict[str, ToolSpec] = {
             "get_customer_profile": ToolSpec(
@@ -60,37 +71,50 @@ class ToolRegistry:
                 description="Get basic non-sensitive profile for the current customer.",
                 arg_schema=CustomerScopeArgs,
                 requires_order_id=False,
-                handler=lambda _args, cid: get_customer_profile(cid, self._store),
+                handler=lambda _args, cid: get_customer_profile(cid, self._current_store()),
             ),
             "get_customer_orders": ToolSpec(
                 name="get_customer_orders",
                 description="List all orders belonging to the current customer.",
                 arg_schema=CustomerScopeArgs,
                 requires_order_id=False,
-                handler=lambda _args, cid: get_customer_orders(cid, self._store),
+                handler=lambda _args, cid: get_customer_orders(cid, self._current_store()),
             ),
             "get_order_details": ToolSpec(
                 name="get_order_details",
                 description="Get order items, status, date, and total for a given order_id.",
                 arg_schema=OrderIdArgs,
                 requires_order_id=True,
-                handler=lambda args, cid: get_order_details(args.order_id, cid, self._store),
+                handler=lambda args, cid: get_order_details(
+                    args.order_id, cid, self._current_store()
+                ),
             ),
             "get_payment_status": ToolSpec(
                 name="get_payment_status",
                 description="Get payment status and transaction reference for a given order_id.",
                 arg_schema=OrderIdArgs,
                 requires_order_id=True,
-                handler=lambda args, cid: get_payment_status(args.order_id, cid, self._store),
+                handler=lambda args, cid: get_payment_status(
+                    args.order_id, cid, self._current_store()
+                ),
             ),
             "get_delivery_status": ToolSpec(
                 name="get_delivery_status",
                 description="Get shipment status, tracking, and delivery estimate for an order_id.",
                 arg_schema=OrderIdArgs,
                 requires_order_id=True,
-                handler=lambda args, cid: get_delivery_status(args.order_id, cid, self._store),
+                handler=lambda args, cid: get_delivery_status(
+                    args.order_id, cid, self._current_store()
+                ),
             ),
         }
+
+    def _current_store(self) -> dict[str, Any]:
+        if self._explicit_store is not None:
+            return self._explicit_store
+        if self._repo is not None:
+            return self._repo.snapshot_store()
+        return self._store
 
     def describe_tools(self) -> list[dict[str, str]]:
         """Return tool names and descriptions for the LLM planner prompt."""

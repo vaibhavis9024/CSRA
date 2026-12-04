@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import threading
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from csra.schemas.support import (
     ActionExecutionResult,
@@ -17,16 +17,28 @@ from csra.schemas.support import (
 )
 from csra.tools.mock_data import load_mock_store
 
+if TYPE_CHECKING:
+    from csra.persistence.repository import CSRARepository
+
 
 class ActionExecutor:
     """Executes allowlisted simulated write actions with idempotency and ownership checks.
 
-    Limitation: idempotency records and store mutations are process-local in memory and are
-    not durable across process restarts without an external transactional database.
+    Uses CSRARepository (SQLite atomic transactions) when configured; falls back to an
+    in-memory store + lock only when constructed without a repository (e.g. unit tests).
     """
 
-    def __init__(self, store: dict[str, Any] | None = None) -> None:
-        self.store = store if store is not None else copy.deepcopy(load_mock_store())
+    def __init__(
+        self,
+        store: dict[str, Any] | None = None,
+        repo: CSRARepository | None = None,
+    ) -> None:
+        self.repo = repo
+        self.store = (
+            store
+            if store is not None
+            else (repo.snapshot_store() if repo is not None else copy.deepcopy(load_mock_store()))
+        )
         self._lock = threading.Lock()
         self._idempotency_records: dict[str, ActionExecutionResult] = {}
 
@@ -36,6 +48,9 @@ class ActionExecutor:
         authorization: AuthorizationResult,
     ) -> ActionExecutionResult:
         """Execute an authorized ActionRequest; refuse unauthorized or unapproved requests."""
+        if self.repo is not None:
+            return self.repo.execute_action_atomically(request, authorization)
+
         now = datetime.now(UTC).isoformat()
         if not authorization.allowed or authorization.status != AuthorizationStatus.AUTHORIZED:
             return ActionExecutionResult(
@@ -74,7 +89,7 @@ class ActionExecutor:
                 idempotency_key=request.idempotency_key,
                 success=False,
                 status="failed",
-                error=f"Unsupported action type: {request.action_type.value}",
+                error=f"Unsupported action type: {request.actioan_type.value}",
                 executed_at=executed_at,
             )
         return handler(request, executed_at)

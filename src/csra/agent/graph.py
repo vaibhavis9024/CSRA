@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
@@ -26,8 +27,10 @@ from csra.llm.client import (
 )
 from csra.rag.retriever import PolicyRetriever, build_policy_query
 from csra.schemas.support import (
+    ActionExecutionResult,
     ActionLifecycleStatus,
     ActionType,
+    AuthorizationResult,
     AuthorizationStatus,
     InvestigationPlan,
     InvestigationSummary,
@@ -36,9 +39,13 @@ from csra.schemas.support import (
     RiskLevel,
     SupportRequest,
     ToolResult,
+    VerificationResult,
 )
 from csra.tools.execution import ActionExecutor, verify_action_execution
 from csra.tools.registry import ToolRegistry
+
+if TYPE_CHECKING:
+    from csra.persistence.repository import CSRARepository
 from evals.models.base import BaseModelAdapter
 
 logger = logging.getLogger(__name__)
@@ -173,6 +180,9 @@ def build_stage1_graph(
     include_proposal: bool = False,
     include_action_execution: bool = False,
     action_executor: ActionExecutor | None = None,
+    repository: CSRARepository | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    rag_retry_attempts: int = 1,
 ) -> Any:
     """Compile the Stage 1/2/3/4 bounded investigation + RAG + proposal + action workflow."""
     understand_request, validate_output = _build_understanding_nodes(llm_client)
@@ -333,6 +343,11 @@ def build_stage1_graph(
         )
         logger.info("Node 'retrieve_policies' started for session=%s", session_id)
         retrieval = policy_retriever.retrieve(query)
+        attempts = 0
+        while retrieval.status == "failed" and attempts < rag_retry_attempts:
+            attempts += 1
+            logger.info("Retrying read-only policy retrieval attempt=%d session=%s", attempts, session_id)
+            retrieval = policy_retriever.retrieve(query)
         return {
             "policy_query": retrieval.query,
             "retrieved_policy_chunks": retrieval.chunks,
@@ -596,7 +611,8 @@ def build_stage1_graph(
     )
     graph.add_edge("retrieve_policies", "generate_summary")
 
-    executor = action_executor or ActionExecutor(store=tool_registry._store)
+    repo = repository or (action_executor.repo if action_executor else None)
+    executor = action_executor or ActionExecutor(store=tool_registry._current_store(), repo=repo)
 
     async def build_action_request_step(state: SupportAgentState) -> dict[str, Any]:
         req, early_auth = build_action_request(
@@ -620,6 +636,10 @@ def build_stage1_graph(
                 "authorization_result": early_auth,
                 "pending_approval": False,
             }
+        assert req is not None
+        if repo is not None:
+            ledger_row, _ = repo.create_or_get_action(req, state["session_id"])
+            req = req.model_copy(update={"action_id": ledger_row["action_id"]})
         return {
             "action_lifecycle_status": ActionLifecycleStatus.ACTION_REQUESTED.value,
             "action_request": req,
@@ -630,6 +650,48 @@ def build_stage1_graph(
         req = state.get("action_request")
         if req is None:
             return {}
+
+        # Action ledger is authoritative over stale LangGraph checkpoints
+        if repo is not None:
+            existing = repo.get_action_by_idempotency_key(req.idempotency_key)
+            if existing and existing["lifecycle_status"] in (
+                "completed",
+                "execution_committed",
+                "verifying",
+                "execution_started",
+                "execution_uncertain",
+                "failed",
+                "verification_failed",
+                "requires_investigation",
+            ):
+                prior_exec = (
+                    ActionExecutionResult.model_validate(existing["execution_result"])
+                    if existing.get("execution_result")
+                    else None
+                )
+                prior_ver = (
+                    VerificationResult.model_validate(existing["verification_result"])
+                    if existing.get("verification_result")
+                    else None
+                )
+                return {
+                    "action_lifecycle_status": existing["lifecycle_status"],
+                    "action_execution_result": prior_exec,
+                    "verification_result": prior_ver,
+                    "authorization_result": AuthorizationResult(
+                        status=AuthorizationStatus.REJECTED
+                        if existing["lifecycle_status"] == "requires_investigation"
+                        else AuthorizationStatus.AUTHORIZED,
+                        allowed=False,
+                        reason_codes=["LEDGER_ALREADY_PROCESSED"],
+                        reasons=["Action already recorded in durable ledger."],
+                        action_id=existing["action_id"],
+                    ),
+                    "requires_human_review": existing["lifecycle_status"]
+                    in ("failed", "verification_failed", "requires_investigation"),
+                }
+
+        store_view = repo.snapshot_store() if repo is not None else executor.store
         auth_res = authorize_action(
             action_request=req,
             proposal=state.get("resolution_proposal"),
@@ -639,8 +701,10 @@ def build_stage1_graph(
             policy_retrieval_status=state.get("policy_retrieval_status", "not_run"),
             investigation_status=state.get("investigation_status", "incomplete"),
             issue_analysis=state.get("issue_analysis"),
-            store=executor.store,
+            store=store_view,
         )
+        if repo is not None:
+            repo.record_authorization(req.action_id, auth_res)
         updated_req = req.model_copy(update={"authorization_status": auth_res.status.value})
         pending = auth_res.status == AuthorizationStatus.APPROVAL_REQUIRED
         needs_review = bool(state.get("requires_human_review", False)) or auth_res.requires_approval
@@ -684,7 +748,10 @@ def build_stage1_graph(
         req = state["action_request"]
         exec_res = state["action_execution_result"]
         assert req is not None and exec_res is not None
-        ver_res = verify_action_execution(req, exec_res, executor.store)
+        store_view = repo.snapshot_store() if repo is not None else executor.store
+        ver_res = verify_action_execution(req, exec_res, store_view)
+        if repo is not None:
+            repo.record_verification(req.action_id, ver_res)
         if ver_res.status == "verified":
             return {
                 "verification_result": ver_res,
@@ -767,7 +834,7 @@ def build_stage1_graph(
     else:
         graph.add_edge("generate_summary", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def build_stage3_graph(
@@ -795,11 +862,13 @@ def build_stage4_graph(
     tool_registry: ToolRegistry,
     policy_retriever: PolicyRetriever | None = None,
     action_executor: ActionExecutor | None = None,
+    repository: CSRARepository | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_tools_per_plan: int = DEFAULT_MAX_TOOLS_PER_PLAN,
 ) -> Any:
-    """Compile the full Stage 4 workflow including action authorization, execution & verification."""
+    """Compile the full Stage 4/5 workflow with persistence, checkpointing & verification."""
     return build_stage1_graph(
         llm_client=llm_client,
         tool_registry=tool_registry,
@@ -810,4 +879,6 @@ def build_stage4_graph(
         include_proposal=True,
         include_action_execution=True,
         action_executor=action_executor,
+        repository=repository,
+        checkpointer=checkpointer,
     )

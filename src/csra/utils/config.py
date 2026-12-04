@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     langsmith_project: str = "csra-stage3-evals"
     langsmith_endpoint: str = "https://api.smith.langchain.com"
 
+    # Stage 5 Persistence & Reliability
+    sqlite_db_path: str = "data/csra_state.db"
+    approval_ttl_hours: int = 24
+    rag_retry_attempts: int = 1
+
 
 @lru_cache
 def get_settings() -> Settings:
