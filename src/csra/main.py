@@ -1,14 +1,20 @@
 """FastAPI application entry point for CSRA."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import logging
 
 import uvicorn
 from fastapi import FastAPI
 
 from csra import __version__
 from csra.api.routes import router as support_router
+from csra.persistence import (
+    CSRARepository,
+    DatabaseManager,
+    RecoveryService,
+    SQLiteCheckpointSaver,
+)
 from csra.utils.config import get_settings
 from csra.utils.logging import setup_logging
 
@@ -20,12 +26,26 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage startup and shutdown of shared application resources."""
+    """Manage startup, crash recovery, and shutdown of shared application resources."""
     app.state.llm_client = None
-    yield
-    client = getattr(app.state, "llm_client", None)
-    if client is not None:
-        await client.aclose()
+    db = DatabaseManager(db_path=settings.sqlite_db_path)
+    repo = CSRARepository(db)
+    checkpointer = SQLiteCheckpointSaver(db)
+    recovery_report = RecoveryService(repo).recover_pending_actions()
+    if recovery_report.inspected > 0:
+        logger.info("Startup action recovery report: %s", recovery_report.model_dump())
+
+    app.state.db_manager = db
+    app.state.repository = repo
+    app.state.checkpointer = checkpointer
+    app.state.recovery_report = recovery_report
+    try:
+        yield
+    finally:
+        client = getattr(app.state, "llm_client", None)
+        if client is not None:
+            await client.aclose()
+        db.close()
 
 
 app = FastAPI(

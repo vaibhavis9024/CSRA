@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from csra.agent.graph import build_stage4_graph
 from csra.llm.client import LLMServiceError, create_llm_client
+from csra.persistence import CSRARepository, SQLiteCheckpointSaver
 from csra.rag.retriever import PolicyRetriever, get_policy_retriever
 from csra.schemas.support import (
     ActionLifecycleStatus,
@@ -55,33 +56,6 @@ def get_llm_client(request: Request) -> BaseModelAdapter:
     return client
 
 
-@router.post("/support", response_model=SupportResponse)
-async def handle_support_request(
-    payload: SupportRequest,
-    llm_client: Annotated[BaseModelAdapter, Depends(get_llm_client)],
-    tool_registry: Annotated[ToolRegistry, Depends(get_tool_registry)],
-    policy_retriever: Annotated[PolicyRetriever, Depends(get_policy_retriever)],
-) -> SupportResponse:
-    """Understand, investigate, and retrieve policies for a support request."""
-    start = time.perf_counter()
-    logger.info("Workflow started for session=%s", payload.session_id)
-
-    executor = ActionExecutor(store=tool_registry._store)
-    graph = build_stage4_graph(
-        llm_client,
-        tool_registry,
-        policy_retriever=policy_retriever,
-        action_executor=executor,
-    )
-    result = await graph.ainvoke(
-        {
-            "session_id": payload.session_id,
-            "customer_id": payload.customer_id,
-            "message": payload.message,
-            "order_id": payload.order_id,
-            "processing_status": "started",
-        }
-    )
 
     duration_ms = (time.perf_counter() - start) * 1000.0
     if result.get("processing_status") == "failed" or result.get("issue_analysis") is None:
