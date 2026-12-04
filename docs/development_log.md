@@ -100,3 +100,37 @@ I investigated several failing cases and implemented the following improvements:
 ### Outcome
 
 Improved CSRA's decision-making reliability and safety through better escalation logic, tool dependency checks, validation, and fallback handling.
+
+---
+
+# Day 5 — Stage 4 (Action Authorization & Execution) and Stage 5 (Persistence & Recovery)
+
+Today, I extended CSRA to support controlled action execution and durable persistence with crash recovery.
+
+## Stage 4 — Action Authorization & Execution
+
+- **Action lifecycle:** Added the required schemas and states for refunds, order cancellations, and replacements, along with authorization, execution, and verification results.
+- **Authorization:** Implemented a deterministic authorization engine to check customer ownership, available evidence, policy eligibility, and approval requirements before allowing an action.
+- **Controlled execution:** Added `ActionExecutor` for simulated write operations. Actions are executed only after passing authorization checks.
+- **Verification:** Added independent verification by checking the updated store before reporting an action as completed.
+
+## Stage 5 — Persistence & Recovery
+
+- **SQLite persistence:** Added `DatabaseManager` with WAL mode, versioned database migrations, and initial data seeding without overwriting existing data.
+- **Durable action records:** Built `CSRARepository` to store action records, enforce idempotency, manage pending approvals, and maintain an audit log.
+- **Atomic execution:** Added database transactions to ensure that store updates and execution records are saved together.
+- **Crash recovery:** Added `RecoveryService` to handle interrupted actions after a restart without blindly executing them again. It also resumes verification for actions that were already committed.
+- **LangGraph checkpointing:** Added SQLite-based checkpointing to persist workflow state across restarts.
+- **API updates:** Added a read-only endpoint, `GET /api/v1/actions/{action_id}`, to check action status.
+
+## Verification
+
+- `pytest`: **89 tests passed**
+- Ruff checks: Passed
+- Both evaluation pipeline dry runs: Passed
+
+### Outcome
+
+CSRA now supports a complete action lifecycle with authorization, controlled execution, durable storage, idempotency, crash recovery, audit logging, and independent verification.
+
+`Persist → Execute Safely → Record → Recover → Verify`
